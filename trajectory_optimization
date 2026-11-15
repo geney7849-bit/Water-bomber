@@ -1,0 +1,255 @@
+import amigo as am
+import numpy as np
+
+
+class BomberDynamics(am.Component):
+    def __init__(self, scaling):
+        
+        super().__init__()
+        
+        self.scaling = scaling
+        
+        self.add_constant("rho", value=1.225)
+        self.add_constant("g", value=9.81)
+        self.add_constant("S", value=100.0)
+        self.add_constant("CL0", value=0.1)
+        self.add_constant("CL_alpha", value=5.0)
+        self.add_constant("CD0", value=0.02)
+        
+        AR = 28.6**2 / 100.0
+        self.add_constant("K", value=1.0 / (np.pi * 0.8 * AR))
+        self.add_constant("tsfc", value=3.0e-5)
+        self.add_constant("tau_alpha", value=0.75)
+        self.add_constant("mass_empty", value=15182.0)
+        self.add_constant("mass_payload", value=6137.0)
+
+        self.add_input("thrust", label="Engine Thrust Control")
+        self.add_input("alpha_req", label="Commanded Alpha Control")
+        self.add_input("q", shape=6, label="state variables")
+        self.add_input("qdot", shape=6, label="state derivatives")
+        self.add_constraint("res", shape=6, label="dynamics")
+
+    def compute(self):
+        rho = self.constants["rho"]
+        g = self.constants["g"]
+        S = self.constants["S"]
+        CL0 = self.constants["CL0"]
+        CL_alpha = self.constants["CL_alpha"]
+        CD0 = self.constants["CD0"]
+        K = self.constants["K"]
+        tsfc = self.constants["tsfc"]
+        tau_alpha = self.constants["tau_alpha"]
+        mass_empty = self.constants["mass_empty"]
+        mass_payload = self.constants["mass_payload"]
+
+        thrust = self.inputs["thrust"]
+        alpha_req = self.inputs["alpha_req"]
+        q = self.inputs["q"]
+        qdot = self.inputs["qdot"]
+
+        u = self.scaling["velocity"] * q[2]
+        v = self.scaling["velocity"] * q[3]
+        m_fuel = self.scaling["mass"] * q[4]
+        alpha = self.scaling["angle"] * q[5]
+
+        mass = mass_empty + mass_payload - m_fuel
+        
+        V = (u**2 + v**2)**0.5
+        sin_gamma = v / V
+        cos_gamma = u / V
+        
+        sin_theta = sin_gamma * am.cos(alpha) + cos_gamma * am.sin(alpha)
+        cos_theta = cos_gamma * am.cos(alpha) - sin_gamma * am.sin(alpha)
+
+        q0 = 0.5 * rho * V**2
+        CL_actual = CL0 + CL_alpha * alpha
+        CD_actual = CD0 + K * CL_actual**2
+        
+        base_drag = q0 * S * 0.05
+        lift = q0 * S * CL_actual
+        drag = q0 * S * CD_actual + base_drag
+
+        res = [
+            qdot[0] - u / self.scaling["distance"],
+            qdot[1] - v / self.scaling["distance"],
+            qdot[2] - (thrust * cos_theta - drag * cos_gamma - lift * sin_gamma) / (mass * self.scaling["velocity"]),
+            qdot[3] - (thrust * sin_theta + lift * cos_gamma - drag * sin_gamma - mass * g) / (mass * self.scaling["velocity"]),
+            qdot[4] - (tsfc * thrust) / self.scaling["mass"],
+            qdot[5] - ((alpha_req - alpha) / tau_alpha) / self.scaling["angle"]
+        ]
+        
+        self.constraints["res"] = res
+
+class TrapezoidRule(am.Component):
+    def __init__(self, scaling):
+        super().__init__()
+        self.scaling = scaling
+        
+        # Inputs: The solver's guess for states and the physics engine's output for rates
+        self.add_input("tf")
+        self.add_input("q1")
+        self.add_input("q2")
+        self.add_input("qdot1")
+        self.add_input("qdot2")
+        self.add_constraint("res")
+    
+    def compute(self):
+        tf = self.inputs["tf"]  # scaled final time
+        dt = tf * self.scaling["time"] / num_time_steps
+
+        q1, q2 = self.inputs["q1"], self.inputs["q2"]
+        qdot1, qdot2 = self.inputs["qdot1"], self.inputs["qdot2"]
+
+        self.constraints["res"] = q2 - q1 - 0.5 * dt * (qdot1 + qdot2)
+
+class InitialConditions(am.Component):
+    def __init__(self, scaling):
+        super().__init__()
+        self.scaling = scaling
+        
+        self.add_input("q", shape = 6)
+        self.add_constraint("res", shape = 6)
+    
+    def compute(self):
+        x0, y0, u0, v0, m_fuel0, alpha0 = 0.0, 0.0, 100.0, 0.0, 0.0, 0.0
+        q = self.inputs["q"]
+        self.constraints["res"] = [
+            q[0] - x0/self.scaling["distance"],
+            q[1] - y0/self.scaling["distance"],
+            q[2] - u0/self.scaling["velocity"],
+            q[3] - v0/self.scaling["velocity"],
+            q[4] - m_fuel0/self.scaling["mass"],
+            q[5] - alpha0/self.scaling["angle"]
+        ]
+
+class FinalConditions(am.Component):
+    def __init__(self, scaling):
+        super().__init__()
+        self.scaling = scaling
+        
+        self.add_input("q", shape = 6)
+        self.add_constraint("res", shape=4)
+
+    def compute(self):
+        yf, uf, vf, alphaf = 100.0, 80.0, 0.0, 0.0
+        q = self.inputs["q"]
+        self.constraints["res"] = [
+            q[1] - yf / self.scaling["distance"],
+            q[2] - uf / self.scaling["velocity"],
+            q[3] - vf / self.scaling["velocity"],
+            q[5] - alphaf / self.scaling["angle"],
+        ]
+
+class objectiveFunction(am.Component):
+    def __init__(self, scaling):
+        super().__init__()
+        self.add_input("x_final")
+        self.add_objective("distance")
+
+    def compute(self):
+        self.objective["distance"] = -self.inputs["x_final"]
+
+scaling = {"velocity": 100.0, "distance": 1000.0, "mass": 10000.0, "angle": 1.0, "time": 100.0}
+num_time_steps = 500
+
+#Create components
+bd = BomberDynamics(scaling)
+trap = TrapezoidRule(scaling)
+obj = objectiveFunction(scaling)
+ic = InitialConditions(scaling)
+fc = FinalConditions(scaling)
+
+model = am.Model("water_bomber")
+
+#Add components
+model.add_component("bd", num_time_steps + 1, bd)
+model.add_component("trap", 6 * num_time_steps, trap)
+model.add_component("obj", 1, obj)
+model.add_component("ic", 1, ic)
+model.add_component("fc", 1, fc)
+
+#Link states and derivatives
+for i in range(6):
+    start = i * num_time_steps
+    end = (i + 1) * num_time_steps
+
+    model.link(f"bd.q[:{num_time_steps}, {i}]", f"trap.q1[{start}:{end}]")
+    model.link(f"bd.qdot[:-1, {i}]", f"trap.qdot1[{start}:{end}]")
+    model.link(f"bd.q[1:, {i}]", f"trap.q2[{start}:{end}]")
+    model.link(f"bd.qdot[1:, {i}]", f"trap.qdot2[{start}:{end}]")
+
+# Link Boundary conditions and objective
+model.link("bd.q[0, :]", "ic.q[0, :]")
+model.link(f"bd.q[{num_time_steps}, :]", "fc.q[0, :]")
+model.link(f"bd.q[{num_time_steps}, 0]", "obj.x_final[0]")
+#Link final time to all integration intervals
+model.link("trap.tf[1:]", "trap.tf[0]")
+
+#Compile and allocate memory
+model.build_module()
+model.initialize()
+
+x = model.create_vector()
+tf_guess = 100.0 
+t_frac = np.linspace(0, 1, num_time_steps + 1)
+
+# 1. State Initial Guesses (Linear interpolation based on Initial and Final Conditions)
+x["bd.q[:, 0]"] = (t_frac * 100.0) / scaling["distance"]    # x: 0 to 10000 m
+x["bd.q[:, 1]"] = -10.0 / scaling["distance"]                  # y: Constant -10 m
+x["bd.q[:, 2]"] = 100.0 / scaling["velocity"]                  # u: Constant 100 m/s
+x["bd.q[:, 3]"] = 0.0 / scaling["velocity"]                    # v: Constant 0 m/s
+x["bd.q[:, 4]"] = (t_frac * 6137.0) / scaling["mass"]          # m_fuel: 0 to 6137 kg
+x["bd.q[:, 5]"] = 0.0 / scaling["angle"]                       # alpha: Constant 0 rad
+
+# 2. State Derivative Initial Guesses (Velocity = Distance / tf_guess)
+x["bd.qdot[:, 0]"] = (100.0 / tf_guess) / scaling["distance"] # dx/dt
+x["bd.qdot[:, 1]"] = 0.0                                        # dy/dt
+x["bd.qdot[:, 2]"] = 0.0                                        # du/dt
+x["bd.qdot[:, 3]"] = 0.0                                        # dv/dt
+x["bd.qdot[:, 4]"] = (6137.0 / tf_guess) / scaling["mass"]      # dm_fuel/dt
+x["bd.qdot[:, 5]"] = 0.0                                        # dalpha/dt
+
+# 3. Control and Final Time Initial Guesses
+x["bd.thrust"] = 5000.0  # Arbitrary positive thrust to prevent division/math errors early on
+x["bd.alpha_req"] = 0.0
+x["trap.tf"] = tf_guess / scaling["time"]
+
+# 4. Set Up Bounds
+lower = model.create_vector()
+upper = model.create_vector()
+
+# Unconstrain states and derivatives by default
+lower["bd.q"], upper["bd.q"] = -float("inf"), float("inf")
+lower["bd.qdot"], upper["bd.qdot"] = -float("inf"), float("inf")
+
+# Apply physical bounds to specific states
+lower["bd.q[:, 1]"] = -10.0 / scaling["distance"]           # y: Cannot fly underground
+lower["bd.q[:, 4]"] = -1.0 / scaling["mass"]               # m_fuel: Cannot burn negative fuel
+upper["bd.q[:, 4]"] = 6138.0 / scaling["mass"]            # m_fuel: Cannot burn more than payload
+
+# Apply physical bounds to controls
+lower["bd.thrust"] = 0.0                                  # Engines cannot produce negative thrust
+upper["bd.thrust"] = float("inf")                         # Cap this if your engine has a max thrust limit
+
+lower["bd.alpha_req"] = -np.pi / 2                        # Command limit: -90 degrees
+upper["bd.alpha_req"] = np.pi / 2                         # Command limit: +90 degrees
+
+# Final time bounds
+lower["trap.tf"] = 1.0 / scaling["time"]
+upper["trap.tf"] = float("inf")
+
+opt = am.Optimizer(model, x, lower=lower, upper=upper)
+
+data = opt.optimize({
+    "barrier_strategy": "monotone",
+    "initial_barrier_param": 0.1,
+    "max_iterations": 500,
+    "convergence_tolerance": 1e-8,
+    "init_least_squares_multipliers": True,
+})
+
+tf_opt = float(x["trap.tf[0]"]) * scaling["time"]
+x_final_opt = float(x[f"bd.q[{num_time_steps}, 0]"]) * scaling["distance"]
+
+print(f"Optimized final distance: {x_final_opt:.2f} m")
+print(f"Final time: {tf_opt:.2f} seconds")
