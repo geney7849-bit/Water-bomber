@@ -4,7 +4,6 @@ import numpy as np
 
 class BomberDynamics(am.Component):
     def __init__(self, scaling):
-        
         super().__init__()
         
         self.scaling = scaling
@@ -54,7 +53,7 @@ class BomberDynamics(am.Component):
 
         mass = mass_empty + mass_payload - m_fuel
         
-        V = (u**2 + v**2)**0.5
+        V = (u**2 + v**2 + 1e-6)**0.5
         sin_gamma = v / V
         cos_gamma = u / V
         
@@ -85,7 +84,6 @@ class TrapezoidRule(am.Component):
         super().__init__()
         self.scaling = scaling
         
-        # Inputs: The solver's guess for states and the physics engine's output for rates
         self.add_input("tf")
         self.add_input("q1")
         self.add_input("q2")
@@ -94,7 +92,7 @@ class TrapezoidRule(am.Component):
         self.add_constraint("res")
     
     def compute(self):
-        tf = self.inputs["tf"]  # scaled final time
+        tf = self.inputs["tf"]
         dt = tf * self.scaling["time"] / num_time_steps
 
         q1, q2 = self.inputs["q1"], self.inputs["q2"]
@@ -126,18 +124,33 @@ class FinalConditions(am.Component):
     def __init__(self, scaling):
         super().__init__()
         self.scaling = scaling
-        
         self.add_input("q", shape = 6)
         self.add_constraint("res", shape=4)
 
     def compute(self):
-        yf, uf, vf, alphaf = 100.0, 80.0, 0.0, 0.0
+        yf, uf, vf, alphaf = 0.0, 70.0, 0.0, 0.05
         q = self.inputs["q"]
         self.constraints["res"] = [
             q[1] - yf / self.scaling["distance"],
             q[2] - uf / self.scaling["velocity"],
             q[3] - vf / self.scaling["velocity"],
             q[5] - alphaf / self.scaling["angle"],
+        ]
+
+class Waypoint(am.Component):
+    def __init__(self, scaling, target_altitude):
+        super().__init__()
+        self.scaling = scaling
+        self.add_constant("h_target", value=target_altitude)
+        
+        self.add_input("q", shape=6)
+        self.add_constraint("res", shape=1)
+        
+    def compute(self):
+        h_target = self.constants["h_target"]
+        q = self.inputs["q"]
+        self.constraints["res"] = [
+            q[1] - h_target / self.scaling["distance"]
         ]
 
 class objectiveFunction(am.Component):
@@ -150,94 +163,109 @@ class objectiveFunction(am.Component):
         self.objective["distance"] = -self.inputs["x_final"]
 
 scaling = {"velocity": 100.0, "distance": 1000.0, "mass": 10000.0, "angle": 1.0, "time": 100.0}
-num_time_steps = 500
 
-#Create components
-bd = BomberDynamics(scaling)
-trap = TrapezoidRule(scaling)
-obj = objectiveFunction(scaling)
+num_time_steps = 150 
+cruise_altitude = 1500.0
+
+# 1. Create Components for 3 Phases
+bd_climb = BomberDynamics(scaling)
+trap_climb = TrapezoidRule(scaling)
+
+bd_cruise = BomberDynamics(scaling)
+trap_cruise = TrapezoidRule(scaling)
+
+bd_land = BomberDynamics(scaling)
+trap_land = TrapezoidRule(scaling)
+
+# Create Boundaries
 ic = InitialConditions(scaling)
+top_of_climb = Waypoint(scaling, cruise_altitude)
+top_of_descent = Waypoint(scaling, cruise_altitude)
 fc = FinalConditions(scaling)
+obj = objectiveFunction(scaling)
 
 model = am.Model("water_bomber")
 
-#Add components
-model.add_component("bd", num_time_steps + 1, bd)
-model.add_component("trap", 6 * num_time_steps, trap)
-model.add_component("obj", 1, obj)
+# 2. Add Components to Board
+model.add_component("bd_climb", num_time_steps + 1, bd_climb)
+model.add_component("trap_climb", 6 * num_time_steps, trap_climb)
+
+model.add_component("bd_cruise", num_time_steps + 1, bd_cruise)
+model.add_component("trap_cruise", 6 * num_time_steps, trap_cruise)
+
+model.add_component("bd_land", num_time_steps + 1, bd_land)
+model.add_component("trap_land", 6 * num_time_steps, trap_land)
+
 model.add_component("ic", 1, ic)
+model.add_component("top_of_climb", 1, top_of_climb)
+model.add_component("top_of_descent", 1, top_of_descent)
 model.add_component("fc", 1, fc)
+model.add_component("obj", 1, obj)
 
-#Link states and derivatives
+# 3. Link Intra-Phase Dynamics
+for phase, bd, trap in [("climb", "bd_climb", "trap_climb"), 
+                        ("cruise", "bd_cruise", "trap_cruise"), 
+                        ("land", "bd_land", "trap_land")]:
+    for i in range(6):
+        start, end = i * num_time_steps, (i + 1) * num_time_steps
+        model.link(f"{bd}.q[:{num_time_steps}, {i}]", f"{trap}.q1[{start}:{end}]")
+        model.link(f"{bd}.qdot[:-1, {i}]", f"{trap}.qdot1[{start}:{end}]")
+        model.link(f"{bd}.q[1:, {i}]", f"{trap}.q2[{start}:{end}]")
+        model.link(f"{bd}.qdot[1:, {i}]", f"{trap}.qdot2[{start}:{end}]")
+    
+    model.link(f"{trap}.tf[1:]", f"{trap}.tf[0]")
+
+# 4. Link Inter-Phase Continuity
 for i in range(6):
-    start = i * num_time_steps
-    end = (i + 1) * num_time_steps
+    model.link(f"bd_climb.q[{num_time_steps}, {i}]", f"bd_cruise.q[0, {i}]")
+    model.link(f"bd_cruise.q[{num_time_steps}, {i}]", f"bd_land.q[0, {i}]")
 
-    model.link(f"bd.q[:{num_time_steps}, {i}]", f"trap.q1[{start}:{end}]")
-    model.link(f"bd.qdot[:-1, {i}]", f"trap.qdot1[{start}:{end}]")
-    model.link(f"bd.q[1:, {i}]", f"trap.q2[{start}:{end}]")
-    model.link(f"bd.qdot[1:, {i}]", f"trap.qdot2[{start}:{end}]")
+# 5. Link Boundaries & Objective
+model.link("bd_climb.q[0, :]", "ic.q[0, :]")
+model.link(f"bd_climb.q[{num_time_steps}, :]", "top_of_climb.q[0, :]")
+model.link(f"bd_cruise.q[{num_time_steps}, :]", "top_of_descent.q[0, :]")
+model.link(f"bd_land.q[{num_time_steps}, :]", "fc.q[0, :]")
+model.link(f"bd_land.q[{num_time_steps}, 0]", "obj.x_final[0]")
 
-# Link Boundary conditions and objective
-model.link("bd.q[0, :]", "ic.q[0, :]")
-model.link(f"bd.q[{num_time_steps}, :]", "fc.q[0, :]")
-model.link(f"bd.q[{num_time_steps}, 0]", "obj.x_final[0]")
-#Link final time to all integration intervals
-model.link("trap.tf[1:]", "trap.tf[0]")
-
-#Compile and allocate memory
 model.build_module()
 model.initialize()
 
+# 6. Initialize Guesses & Bounds
 x = model.create_vector()
-tf_guess = 100.0 
-t_frac = np.linspace(0, 1, num_time_steps + 1)
-
-# 1. State Initial Guesses (Linear interpolation based on Initial and Final Conditions)
-x["bd.q[:, 0]"] = (t_frac * 100.0) / scaling["distance"]    # x: 0 to 10000 m
-x["bd.q[:, 1]"] = -10.0 / scaling["distance"]                  # y: Constant -10 m
-x["bd.q[:, 2]"] = 100.0 / scaling["velocity"]                  # u: Constant 100 m/s
-x["bd.q[:, 3]"] = 0.0 / scaling["velocity"]                    # v: Constant 0 m/s
-x["bd.q[:, 4]"] = (t_frac * 6137.0) / scaling["mass"]          # m_fuel: 0 to 6137 kg
-x["bd.q[:, 5]"] = 0.0 / scaling["angle"]                       # alpha: Constant 0 rad
-
-# 2. State Derivative Initial Guesses (Velocity = Distance / tf_guess)
-x["bd.qdot[:, 0]"] = (100.0 / tf_guess) / scaling["distance"] # dx/dt
-x["bd.qdot[:, 1]"] = 0.0                                        # dy/dt
-x["bd.qdot[:, 2]"] = 0.0                                        # du/dt
-x["bd.qdot[:, 3]"] = 0.0                                        # dv/dt
-x["bd.qdot[:, 4]"] = (6137.0 / tf_guess) / scaling["mass"]      # dm_fuel/dt
-x["bd.qdot[:, 5]"] = 0.0                                        # dalpha/dt
-
-# 3. Control and Final Time Initial Guesses
-x["bd.thrust"] = 5000.0  # Arbitrary positive thrust to prevent division/math errors early on
-x["bd.alpha_req"] = 0.0
-x["trap.tf"] = tf_guess / scaling["time"]
-
-# 4. Set Up Bounds
 lower = model.create_vector()
 upper = model.create_vector()
 
-# Unconstrain states and derivatives by default
-lower["bd.q"], upper["bd.q"] = -float("inf"), float("inf")
-lower["bd.qdot"], upper["bd.qdot"] = -float("inf"), float("inf")
+x["bd_climb.q"][:, 2] = 100.0 / scaling["velocity"]
+x["bd_climb.thrust"][:] = 65000.0
 
-# Apply physical bounds to specific states
-lower["bd.q[:, 1]"] = -10.0 / scaling["distance"]           # y: Cannot fly underground
-lower["bd.q[:, 4]"] = -1.0 / scaling["mass"]               # m_fuel: Cannot burn negative fuel
-upper["bd.q[:, 4]"] = 6138.0 / scaling["mass"]            # m_fuel: Cannot burn more than payload
+x["bd_cruise.q"][:, 2] = 80.0 / scaling["velocity"] 
+x["bd_cruise.thrust"][:] = 35000.0
 
-# Apply physical bounds to controls
-lower["bd.thrust"] = 0.0                                  # Engines cannot produce negative thrust
-upper["bd.thrust"] = float("inf")                         # Cap this if your engine has a max thrust limit
+x["bd_land.q"][:, 2] = 70.0 / scaling["velocity"] 
+x["bd_land.thrust"][:] = 7700.0
 
-lower["bd.alpha_req"] = -np.pi / 2                        # Command limit: -90 degrees
-upper["bd.alpha_req"] = np.pi / 2                         # Command limit: +90 degrees
+for phase in ["bd_climb", "bd_cruise", "bd_land"]:
+    lower[f"{phase}.q"][:] = -1e20
+    upper[f"{phase}.q"][:] = 1e20
+    lower[f"{phase}.qdot"][:] = -1e20
+    upper[f"{phase}.qdot"][:] = 1e20
 
-# Final time bounds
-lower["trap.tf"] = 1.0 / scaling["time"]
-upper["trap.tf"] = float("inf")
+    lower[f"{phase}.q"][:, 0] = 0.0
+    lower[f"{phase}.q"][:, 1] = -10.0 / scaling["distance"]
+    lower[f"{phase}.q"][:, 4] = 0.0
+    upper[f"{phase}.q"][:, 4] = 6137.0 / scaling["mass"]
+    
+    lower[f"{phase}.thrust"][:] = 0.0
+    upper[f"{phase}.thrust"][:] = 1e20
+    lower[f"{phase}.alpha_req"][:] = -np.pi / 2
+    upper[f"{phase}.alpha_req"][:] = np.pi / 2
 
+for trap in ["trap_climb", "trap_cruise", "trap_land"]:
+    lower[f"{trap}.tf"][:] = 1.0 / scaling["time"]
+    upper[f"{trap}.tf"][:] = 1e20
+    x[f"{trap}.tf"][:] = 100.0 / scaling["time"]
+
+# --- RUN THE OPTIMIZER ---
 opt = am.Optimizer(model, x, lower=lower, upper=upper)
 
 data = opt.optimize({
@@ -248,8 +276,14 @@ data = opt.optimize({
     "init_least_squares_multipliers": True,
 })
 
-tf_opt = float(x["trap.tf[0]"]) * scaling["time"]
-x_final_opt = float(x[f"bd.q[{num_time_steps}, 0]"]) * scaling["distance"]
+# --- EXTRACT RESULTS ---
+tf_climb = float(x["trap_climb.tf[0]"]) * scaling["time"]
+tf_cruise = float(x["trap_cruise.tf[0]"]) * scaling["time"]
+tf_land = float(x["trap_land.tf[0]"]) * scaling["time"]
+total_time = tf_climb + tf_cruise + tf_land
 
+x_final_opt = float(x[f"bd_land.q[{num_time_steps}, 0]"]) * scaling["distance"]
+
+print(f"Climb time: {tf_climb:.2f} s | Cruise time: {tf_cruise:.2f} s | Land time: {tf_land:.2f} s")
+print(f"Total time: {total_time:.2f} seconds")
 print(f"Optimized final distance: {x_final_opt:.2f} m")
-print(f"Final time: {tf_opt:.2f} seconds")
